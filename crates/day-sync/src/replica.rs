@@ -827,8 +827,15 @@ impl Replica {
             return Err(Error::WrongEndpoint);
         }
         let directory = vec![format!("day-sync-v5-{}", self.space)];
-        store.ensure_directory(&directory).await?;
-        let names = self.sync_members(store, &directory).await?;
+        let listing = match store.list(&directory).await {
+            Ok(names) => Some(names),
+            Err(error) if error.kind == StoreErrorKind::NotFound => {
+                store.ensure_directory(&directory).await?;
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let names = self.sync_members(store, &directory, listing).await?;
         Ok((directory, names))
     }
     // A listing is not a transaction with the subsequent GETs. A peer may replace the

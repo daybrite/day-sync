@@ -42,6 +42,9 @@ struct Store {
     fault_controls: bool,
     puts: usize,
     collections: Vec<String>,
+    listing_status: Option<u16>,
+    last_listing_depth: Option<String>,
+    publish_after_listing: BTreeMap<String, Vec<u8>>,
     mkdir_status: Option<u16>,
     delete_status: Option<u16>,
     lose_move_ack: bool,
@@ -117,10 +120,18 @@ fn setup() -> (WebDavStore, Arc<Mutex<Store>>, Simulation) {
                 }
             },
             "PROPFIND"=>{
-                let zero=request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("depth")&&v=="0");
+                let depth = request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("depth")).map(|(_, v)| v.clone());
+                let zero = depth.as_deref() == Some("0");
+                s.last_listing_depth = depth;
+                if let Some(status) = s.listing_status.take() { return Ok(Reply::new(status, vec![])); }
+                if !s.collections.contains(&path) { return Ok(Reply::new(404, vec![])); }
                 let mut xml=String::from("<d:multistatus xmlns:d='DAV:'>");
                 if !matches!(s.fault,Fault::IncompleteListing){let _=write!(xml,"<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");}
                 if !zero{for name in s.files.keys().filter(|p|p.starts_with(&path)){let _=write!(xml,"<d:response><d:href>{name}</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");}}
+                if !zero {
+                    let mut concurrent = std::mem::take(&mut s.publish_after_listing);
+                    s.files.append(&mut concurrent);
+                }
                 xml+="</d:multistatus>";Ok(Reply::new(207,xml.into_bytes()))
             },_=>panic!("unexpected method")
         }
@@ -226,11 +237,20 @@ fn network_admission_preserves_outbox_and_incomplete_listing_is_not_success() {
         }
         client.client().set_network_state(NetworkState::Available);
         a.sync(&client).await.unwrap();
+        a.commit(vec![edit()]).await.unwrap();
+        let before = sim.requests().len();
         state.lock().unwrap().fault = Fault::IncompleteListing;
         std::assert_matches!(
             a.sync(&client).await,
             Err(day_sync::Error::Store(e)) if e.kind == StoreErrorKind::IncompleteListing);
-        assert_eq!(a.snapshot().await.unwrap().bookmarks.len(), 1);
+        let requests = sim.requests();
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(requests[before].method, "PROPFIND");
+        assert_eq!(a.snapshot().await.unwrap().pending_uploads, 1);
+        state.lock().unwrap().fault = Fault::None;
+        a.sync(&client).await.unwrap();
+        assert_eq!(a.snapshot().await.unwrap().pending_uploads, 0);
+        assert_eq!(a.snapshot().await.unwrap().bookmarks.len(), 2);
         a.close().await.unwrap();
     });
 }
@@ -299,16 +319,128 @@ fn unchanged_sync_uses_listing_without_redownloading_membership_or_transactions(
         let d = tempfile::tempdir().unwrap();
         let f = Fixture::new().await;
         let a = open(d.path().join("a"), &f).await.unwrap();
-        let (client, _, sim) = setup();
+        let (client, state, sim) = setup();
         a.commit(vec![edit()]).await.unwrap();
         a.sync(&client).await.unwrap();
-        let before = sim.requests().len();
+        let bootstrap = sim.requests();
+        assert_eq!(bootstrap[0].method, "PROPFIND");
+        assert_eq!(bootstrap[1].method, "MKCOL");
+        assert_eq!(bootstrap[0].url, bootstrap[1].url);
+        let descriptor_put = bootstrap
+            .iter()
+            .position(|r| r.method == "PUT" && r.url.ends_with("/space.json"))
+            .unwrap();
+        assert!(
+            bootstrap[descriptor_put + 1..]
+                .windows(2)
+                .any(|r| r[0].method == "GET"
+                    && r[0].url.ends_with("/space.json")
+                    && r[1].method == "PROPFIND")
+        );
         assert_eq!(a.sync(&client).await.unwrap(), SyncReport::default());
         let requests = sim.requests();
-        assert!(!requests[before..].iter().any(|r| r.method == "PUT"
-            || (r.method == "GET"
-                && !r.url.ends_with("/space.json")
-                && !r.url.ends_with("/retired.json"))));
+        let warm = &requests[bootstrap.len()..];
+        assert_eq!(
+            warm.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+            ["PROPFIND", "GET", "GET"]
+        );
+        assert_eq!(warm[0].url, bootstrap[0].url);
+        assert_eq!(
+            state.lock().unwrap().last_listing_depth.as_deref(),
+            Some("1")
+        );
+        assert!(warm[1].url.ends_with("/retired.json"));
+        assert!(warm[2].url.ends_with("/space.json"));
+        a.close().await.unwrap();
+    });
+}
+
+#[test]
+fn failed_listing_never_creates_a_directory_or_loses_pending_work() {
+    block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let a = open(d.path().join("a"), &Fixture::new().await)
+            .await
+            .unwrap();
+        let (client, state, sim) = setup();
+        a.commit(vec![edit()]).await.unwrap();
+        for status in [401, 403, 409, 423, 429, 500, 503, 507] {
+            state.lock().unwrap().listing_status = Some(status);
+            let before = sim.requests().len();
+            assert!(a.sync(&client).await.is_err(), "{status}");
+            let requests = sim.requests();
+            assert_eq!(requests.len(), before + 1, "{status}");
+            assert_eq!(requests[before].method, "PROPFIND");
+            assert_eq!(a.snapshot().await.unwrap().pending_uploads, 1);
+        }
+        a.sync(&client).await.unwrap();
+        assert_eq!(a.snapshot().await.unwrap().pending_uploads, 0);
+        a.close().await.unwrap();
+    });
+}
+
+#[test]
+fn concurrent_bootstrap_discovers_peer_records_in_the_same_sync() {
+    block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fixture::new().await;
+        let a = open(d.path().join("a"), &f).await.unwrap();
+        let b = open(d.path().join("b"), &f).await.unwrap();
+        let (client, state, sim) = setup();
+        a.commit(vec![edit()]).await.unwrap();
+        a.sync(&client).await.unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            // Deliver the founder's files just after answering the new reader's empty listing.
+            s.publish_after_listing = std::mem::take(&mut s.files);
+        }
+        let before = sim.requests().len();
+        b.sync(&client).await.unwrap();
+        let requests = sim.requests();
+        let join = &requests[before..];
+        assert_eq!(join.iter().filter(|r| r.method == "PROPFIND").count(), 2);
+        assert!(!join.iter().any(|r| r.method == "MKCOL"));
+        assert_eq!(
+            b.snapshot().await.unwrap().bookmarks,
+            a.snapshot().await.unwrap().bookmarks
+        );
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}
+
+#[test]
+fn control_reads_detect_retirement_and_replacement_after_the_listing() {
+    block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let a = open(d.path().join("a"), &Fixture::new().await)
+            .await
+            .unwrap();
+        let (client, state, sim) = setup();
+        a.sync(&client).await.unwrap();
+        a.commit(vec![edit()]).await.unwrap();
+        let directory = sim.requests()[0].url.clone();
+        let retired = format!("{directory}retired.json");
+        state
+            .lock()
+            .unwrap()
+            .publish_after_listing
+            .insert(retired.clone(), Vec::new());
+        let before = sim.requests().len();
+        std::assert_matches!(a.sync(&client).await, Err(day_sync::Error::Retired));
+        assert_eq!(sim.requests().len() - before, 2);
+        {
+            let mut s = state.lock().unwrap();
+            s.files.remove(&retired);
+            s.publish_after_listing.insert(
+                format!("{directory}space.json"),
+                Identity::create_space().unwrap().space.to_bytes().unwrap(),
+            );
+        }
+        let before = sim.requests().len();
+        std::assert_matches!(a.sync(&client).await, Err(day_sync::Error::WrongSpace));
+        assert_eq!(sim.requests().len() - before, 3);
+        assert_eq!(a.snapshot().await.unwrap().pending_uploads, 1);
         a.close().await.unwrap();
     });
 }
@@ -358,7 +490,12 @@ fn real_server_contention_responses_require_verified_remote_state() {
                 s.fault = Fault::ContendedControl;
             }
             a.sync(&client).await.unwrap();
-            state.lock().unwrap().mkdir_status = Some(code);
+            {
+                // Another peer creates the folder after PROPFIND returns 404, before MKCOL.
+                let mut s = state.lock().unwrap();
+                s.listing_status = Some(404);
+                s.mkdir_status = Some(code);
+            }
             a.sync(&client).await.unwrap();
             a.close().await.unwrap();
         }

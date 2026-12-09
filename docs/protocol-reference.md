@@ -193,6 +193,11 @@ listing, read, write, create-if-absent, and delete. A listing that cannot be vou
 as incomplete. Eventual visibility is still required for convergence; a fresh device cannot infer
 entirely hidden history from an empty view.
 
+Sync and compaction open an established space with one complete listing, followed by reads of
+`retired.json` and `space.json`. They reuse the listing for membership and input discovery.
+Only a missing directory triggers creation. Bootstrap takes a fresh listing after verifying the
+descriptor so a concurrently initialized space can contribute its members and records.
+
 [`WebDavStore`](../crates/day-sync-webdav/src/lib.rs) uses a WebDAV collection. The `reqwest` feature
 enables that HTTP provider. [`FilesystemStore`](../crates/day-sync-filesystem/src/lib.rs) uses a
 canonical directory path as its endpoint and publishes files through temporary-file replacement.

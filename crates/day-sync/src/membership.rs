@@ -68,6 +68,7 @@ impl Replica {
         &self,
         store: &dyn Store,
         directory: &[String],
+        mut listing: Option<Vec<String>>,
     ) -> Result<Vec<String>, Error> {
         if store.get(directory, "retired.json").await?.is_some() {
             return Err(Error::Retired);
@@ -90,8 +91,14 @@ impl Replica {
                     return Err(Error::Integrity);
                 }
             }
+            listing = None;
         }
-        let names = store.list(directory).await?;
+        // During bootstrap another founder may have populated this space since our first
+        // listing. Use the roster and history visible after the descriptor was established.
+        let names = match listing {
+            Some(names) if names.iter().any(|name| name == "space.json") => names,
+            _ => store.list(directory).await?,
+        };
         if names.len() > wire::MAX_LISTING {
             return Err(Error::Limit);
         }
