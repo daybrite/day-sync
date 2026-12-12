@@ -121,6 +121,11 @@ enum RecordRead {
     Complete(Option<Error>),
     ListedRecordDisappeared(String),
 }
+/// The most inbox entries one apply transaction merges: a bootstrap of thousands of records
+/// commits, and rescans the model, a few times instead of once per record, while each write
+/// stays short enough that local edits queued behind it are not kept waiting long.
+const APPLY_BATCH: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checkpoint {
     BeforeJournal,
@@ -712,7 +717,8 @@ impl Replica {
         }
         Ok(result == 1)
     }
-    /// Drain causally ready inbox entries; unresolved predecessors remain durably queued.
+    /// Drain causally ready inbox entries, merging up to [`APPLY_BATCH`] in each write
+    /// transaction; unresolved predecessors remain durably queued.
     ///
     /// # Errors
     /// Returns the database error when an entry cannot be applied.
@@ -752,27 +758,42 @@ impl Replica {
         loop {
             let identity = self.identity.clone();
             let adapter = self.application.clone();
-            let changed =
-                self.db
-                    .write_with_origin(WriteOrigin::RemoteImport, move |db| {
-                        let changed = db.try_with_connection(|c| {
-                            healthy(c)?;
-                            // Lamport order presents predecessors first during a fresh bootstrap. Actor
-                            // order repeatedly decoded a large blocked suffix on every apply step.
-                            // This is an optimization only: ready() still checks dependency closure.
-                            let pending = rows(
-                                c,
-                                concat!(
-                                    "SELECT actor,sequence FROM _day_sync_transactions WHERE ",
-                                    "applied=0 ORDER BY lamport,actor,sequence"
-                                ),
-                                &[],
-                            )?;
+            let merged = self
+                .db
+                .write_with_origin(WriteOrigin::RemoteImport, move |db| {
+                    let merged = db.try_with_connection(|c| {
+                        healthy(c)?;
+                        // Lamport order presents predecessors first during a fresh bootstrap, so
+                        // one pass usually merges everything ready. Actor order repeatedly
+                        // decoded a large blocked suffix. This is an optimization only: ready()
+                        // still checks dependency closure.
+                        let mut pending = rows(
+                            c,
+                            concat!(
+                                "SELECT actor,sequence FROM _day_sync_transactions WHERE ",
+                                "applied=0 ORDER BY lamport,actor,sequence"
+                            ),
+                            &[],
+                        )?;
+                        let mut merged = 0;
+                        // A merge can make an entry the pass already passed over ready, so
+                        // passes repeat over the blocked ones until one merges nothing.
+                        loop {
+                            let before = merged;
+                            let mut blocked = Vec::new();
                             for key in pending {
-                                let r = rows(c,concat!(
-"SELECT hash,bytes FROM _day_sync_transactions WHERE actor=? ",
-"AND sequence=?"
-),&key)?.remove(0);
+                                if merged == APPLY_BATCH {
+                                    break;
+                                }
+                                let r = rows(
+                                    c,
+                                    concat!(
+                                        "SELECT hash,bytes FROM _day_sync_transactions WHERE ",
+                                        "actor=? AND sequence=?"
+                                    ),
+                                    &key,
+                                )?
+                                .remove(0);
                                 let bytes = r[1].as_blob()?;
                                 if digest(bytes) != r[0].as_text()? {
                                     return Err(error("sync.inbox_integrity"));
@@ -782,21 +803,35 @@ impl Replica {
                                     .map_err(|_| error("sync.inbox_wire"))?;
                                 if storage::ready(c, &tx, &identity)? {
                                     storage::merge(c, &tx, true, adapter.as_deref())?;
-                                    return Ok(true);
+                                    // The projection triggers note each object they touch, and an
+                                    // import never reads the notes (its commit discards them).
+                                    // Cleared now, because the projection's upsert overrides the
+                                    // trigger's `OR IGNORE`: a second merge of the same object in
+                                    // this batch would otherwise abort on the existing note.
+                                    c.execute("DELETE FROM _day_sync_dirty", &[])?;
+                                    merged += 1;
+                                } else {
+                                    blocked.push(key);
                                 }
                             }
-                            Ok(false)
-                        })?;
-                        if changed {
-                            db.rescan()?;
+                            if merged == before || merged == APPLY_BATCH || blocked.is_empty() {
+                                return Ok(merged);
+                            }
+                            pending = blocked;
                         }
-                        Ok(changed)
-                    })
-                    .await?;
-            if !changed {
+                    })?;
+                    // One rescan for the whole batch: the container re-reads resident rows
+                    // once, not once per merged record.
+                    if merged != 0 {
+                        db.rescan()?;
+                    }
+                    Ok(merged)
+                })
+                .await?;
+            if merged == 0 {
                 break;
             }
-            applied += 1;
+            applied += merged;
             (self.probe)(Checkpoint::Applied)?;
         }
         Ok(applied)

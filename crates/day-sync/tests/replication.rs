@@ -295,3 +295,46 @@ fn local_batch_splits_wire_records_without_splitting_local_commit() {
         a.close().await.unwrap();
     });
 }
+#[test]
+fn ready_entries_apply_in_one_transaction_even_when_received_newest_first() {
+    block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let space = Fixture::new().await;
+        let a = open(d.path().join("a.db"), &space).await.unwrap();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = commits.clone();
+        let b = open_with_probe(
+            d.path().join("b.db"),
+            &space,
+            Arc::new(move |point| {
+                if point == Checkpoint::Applied {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        let object = id();
+        for n in 0..12 {
+            a.commit(vec![edit(&object, &format!("edit {n}"))])
+                .await
+                .unwrap();
+        }
+        support::deliver_members(&a, &b).await;
+        // Newest first: every entry but the oldest waits on a predecessor, so the merges
+        // unblock one another within the batch.
+        for object in a.local_objects().await.unwrap().into_iter().rev() {
+            b.receive(object).await.unwrap();
+        }
+        assert_eq!(b.apply_ready().await.unwrap(), 12);
+        assert_eq!(
+            commits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one apply transaction for the whole batch"
+        );
+        assert_eq!(b.snapshot().await.unwrap().bookmarks[0].title, "edit 11");
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}
