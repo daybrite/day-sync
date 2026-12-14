@@ -3,7 +3,7 @@
 //! A public device roster for coordinated checkpoints, not an authorization mechanism.
 use crate::store::{Store, StoreError, StoreErrorKind};
 use crate::{Error, Identity, Object, Replica, Space, storage, wire};
-use day_persistence::WriteOrigin;
+use day_persistence::{SqliteConnectionExt, WriteOrigin};
 pub(crate) fn member_name(name: &str) -> Result<&str, Error> {
     let actor = name
         .strip_prefix("member-")
@@ -135,13 +135,13 @@ impl Replica {
                 .db
                 .read(move |db| {
                     db.try_with_connection(|c| {
-                        Ok(storage::number(
-                            &storage::rows(
-                                c,
+                        let (storage::Counter(published),) = c
+                            .query_one(
                                 "SELECT published FROM _day_sync_members WHERE actor=?",
                                 &[storage::text(query_actor)],
-                            )?[0][0],
-                        )? != 0)
+                            )?
+                            .ok_or_else(|| storage::error("sync.invalid_member"))?;
+                        Ok(published != 0)
                     })
                 })
                 .await?;

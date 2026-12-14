@@ -15,7 +15,8 @@ mod storage;
 pub use identity::{Identity, Space};
 mod wire;
 use day_persistence::{
-    DatabaseWorker, DbError, Model, ModelContainer, Sqlite, Value, WriteOrigin, schema,
+    DatabaseWorker, DbError, Model, ModelContainer, Sqlite, SqliteConnectionExt, Value,
+    WriteOrigin, schema,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +26,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use storage::{config, error, frontier, healthy, int, number, rows, text};
+use storage::{Counter, config, error, frontier, healthy, int, number, rows, text};
 use wire::digest;
 
 #[derive(Model, Clone, Default, Debug, PartialEq, Eq)]
@@ -223,19 +224,18 @@ impl Drop for RunGuard {
         self.0.store(false, Ordering::Release);
     }
 }
-fn decode_candidate(r: &[Value]) -> Result<Candidate, DbError> {
+/// A `_day_sync_candidates` row: object, actor, sequence, value.
+type CandidateRow = (String, String, Counter, Option<Vec<u8>>);
+fn decode_candidate((id, actor, Counter(sequence), value): CandidateRow) -> Result<Candidate, DbError> {
     Ok(Candidate {
-        id: r[0].as_text()?.into(),
-        actor: r[1].as_text()?.into(),
-        sequence: number(&r[2])?,
-        value: if r[3] == Value::Null {
-            None
-        } else {
-            Some(
-                serde_json::from_slice(r[3].as_blob()?)
-                    .map_err(|_| error("sync.invalid_candidate"))?,
-            )
-        },
+        id,
+        actor,
+        sequence,
+        value: value
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| error("sync.invalid_candidate"))?,
     })
 }
 fn object_candidates(
@@ -243,13 +243,14 @@ fn object_candidates(
     id: &str,
     revision: u32,
 ) -> Result<Vec<Candidate>, DbError> {
-    let rows = rows(
-        c,
+    c.query_as::<CandidateRow>(
         "SELECT object,actor,sequence,value FROM _day_sync_candidates
          WHERE object=? AND requires<=? ORDER BY actor,sequence",
         &[text(id), Value::Int(i64::from(revision))],
-    )?;
-    rows.iter().map(|r| decode_candidate(r)).collect()
+    )?
+    .into_iter()
+    .map(decode_candidate)
+    .collect()
 }
 fn stage_change(db: &ModelContainer, change: Change) -> Result<(), DbError> {
     if let Some(v) = change.value {
@@ -349,9 +350,12 @@ impl Replica {
                     if name != init_identity.space.profile {
                         return Err(error("sync.wrong_application_profile"));
                     }
-                    let saved = rows(c, "SELECT name FROM _day_sync_profile WHERE id=1", &[])?;
-                    if let Some(row) = saved.first() {
-                        if row[0].as_text()? != name {
+                    let saved = c.query_one::<(String,)>(
+                        "SELECT name FROM _day_sync_profile WHERE id=1",
+                        &[],
+                    )?;
+                    if let Some((saved,)) = saved {
+                        if saved != name {
                             return Err(error("sync.wrong_application_profile"));
                         }
                     } else {
@@ -380,7 +384,7 @@ impl Replica {
         })
         .await?;
         let actor = db
-            .read(|db| db.try_with_connection(|c| Ok(config(c)?[1].as_text()?.to_owned())))
+            .read(|db| db.try_with_connection(|c| Ok(config(c)?.actor)))
             .await?;
         Ok(Self {
             identity,
@@ -491,53 +495,47 @@ impl Replica {
             .db
             .read(|db| {
                 db.try_with_connection(|c| {
-                    let bookmarks = rows(
-                        c,
-                        "SELECT id,url,title FROM sync_bookmarks ORDER BY id",
-                        &[],
-                    )?
-                    .into_iter()
-                    .map(|r| {
-                        Ok(Bookmark {
-                            id: r[0].as_text()?.into(),
-                            url: r[1].as_text()?.into(),
-                            title: r[2].as_text()?.into(),
-                        })
-                    })
-                    .collect::<Result<_, DbError>>()?;
+                    let bookmarks = c
+                        .query_as::<(String, String, String)>(
+                            "SELECT id,url,title FROM sync_bookmarks ORDER BY id",
+                            &[],
+                        )?
+                        .into_iter()
+                        .map(|(id, url, title)| Bookmark { id, url, title })
+                        .collect();
 
-                    let candidates = rows(
-                        c,
-                        concat!(
-                            "SELECT object,actor,sequence,value FROM ",
-                            "_day_sync_candidates ORDER BY object,actor,sequence"
-                        ),
-                        &[],
-                    )?
-                    .into_iter()
-                    .map(|r| decode_candidate(&r))
-                    .collect::<Result<_, DbError>>()?;
+                    let candidates = c
+                        .query_as::<CandidateRow>(
+                            concat!(
+                                "SELECT object,actor,sequence,value FROM ",
+                                "_day_sync_candidates ORDER BY object,actor,sequence"
+                            ),
+                            &[],
+                        )?
+                        .into_iter()
+                        .map(decode_candidate)
+                        .collect::<Result<_, DbError>>()?;
 
-                    let counts = rows(
-                        c,
-                        concat!(
-                            "SELECT count(*),coalesce(sum(local=1 AND ",
-                            "published=0),0),coalesce(sum(applied=0),0) FROM _day_sync_transactions"
-                        ),
-                        &[],
-                    )?
-                    .remove(0);
+                    let (Counter(transactions), Counter(pending_uploads), Counter(waiting)) = c
+                        .query_one(
+                            concat!(
+                                "SELECT count(*),coalesce(sum(local=1 AND ",
+                                "published=0),0),coalesce(sum(applied=0),0) FROM _day_sync_transactions"
+                            ),
+                            &[],
+                        )?
+                        .unwrap_or_default();
                     let (held, required_revision) = storage::held(c)?;
                     Ok(Snapshot {
                         bookmarks,
                         candidates,
                         frontier: frontier(c)?,
-                        transactions: number(&counts[0])?,
-                        pending_uploads: number(&counts[1])?,
-                        waiting: number(&counts[2])?,
+                        transactions,
+                        pending_uploads,
+                        waiting,
                         held,
                         required_revision,
-                        poisoned: number(&config(c)?[5])? != 0,
+                        poisoned: config(c)?.poisoned != 0,
                     })
                 })
             })
@@ -557,8 +555,7 @@ impl Replica {
             .read(move |db| {
                 db.try_with_connection(|c| {
                     healthy(c)?;
-                    rows(
-                        c,
+                    c.query_as::<(String, Vec<u8>)>(
                         if hash.is_some() {
                             "SELECT hash,bytes FROM _day_sync_transactions WHERE local=1 AND published=0 AND hash=?"
                         } else if pending {
@@ -578,9 +575,7 @@ impl Replica {
                         &hash.into_iter().map(text).collect::<Vec<_>>(),
                     )?
                     .into_iter()
-                    .map(|r| {
-                        let bytes = r[1].as_blob()?.to_vec();
-                        let hash = r[0].as_text()?;
+                    .map(|(hash, bytes)| {
                         if digest(&bytes) != hash {
                             return Err(error("sync.local_integrity"));
                         }
@@ -588,7 +583,7 @@ impl Replica {
                             .decode_record(&bytes)
                             .map_err(|_| error("sync.local_wire"))?;
                         Ok(Object {
-                            filename: tx.filename(hash),
+                            filename: tx.filename(&hash),
                             bytes,
                         })
                     })
@@ -670,15 +665,14 @@ impl Replica {
 
                         return Ok(0);
                     }
-                    let heads = rows(
-                        c,
+                    let head = c.query_one::<(Counter, String)>(
                         "SELECT sequence,hash FROM _day_sync_frontiers WHERE actor=?",
                         &[text(&actor)],
                     )?;
-                    if let Some(h) = heads.first()
-                        && sequence <= number(&h[0])?
+                    if let Some((Counter(through), head)) = head
+                        && sequence <= through
                     {
-                        if sequence == number(&h[0])? && h[1].as_text()? != hash {
+                        if sequence == through && head != hash {
                             c.execute("UPDATE _day_sync_config SET poisoned=1 WHERE id=1", &[])?;
                             return Ok(2);
                         }
@@ -686,7 +680,7 @@ impl Replica {
                     }
                     // A clone may advertise a NEW sequence for our own actor before this copy wrote it.
                     // Never import it and then issue the same local sequence from a stale counter.
-                    if config(c)?[1].as_text()? == actor {
+                    if config(c)?.actor == actor {
                         c.execute(
                             concat!(
                                 "INSERT OR IGNORE INTO ",
@@ -785,21 +779,20 @@ impl Replica {
                                 if merged == APPLY_BATCH {
                                     break;
                                 }
-                                let r = rows(
-                                    c,
-                                    concat!(
-                                        "SELECT hash,bytes FROM _day_sync_transactions WHERE ",
-                                        "actor=? AND sequence=?"
-                                    ),
-                                    &key,
-                                )?
-                                .remove(0);
-                                let bytes = r[1].as_blob()?;
-                                if digest(bytes) != r[0].as_text()? {
+                                let (hash, bytes) = c
+                                    .query_one::<(String, Vec<u8>)>(
+                                        concat!(
+                                            "SELECT hash,bytes FROM _day_sync_transactions WHERE ",
+                                            "actor=? AND sequence=?"
+                                        ),
+                                        &key,
+                                    )?
+                                    .ok_or_else(|| error("sync.inbox_integrity"))?;
+                                if digest(&bytes) != hash {
                                     return Err(error("sync.inbox_integrity"));
                                 }
                                 let tx = identity
-                                    .decode_record(bytes)
+                                    .decode_record(&bytes)
                                     .map_err(|_| error("sync.inbox_wire"))?;
                                 if storage::ready(c, &tx, &identity)? {
                                     storage::merge(c, &tx, true, adapter.as_deref())?;
@@ -846,8 +839,10 @@ impl Replica {
             .write_with_origin(WriteOrigin::Maintenance, move |db| {
                 db.try_with_connection(|c| {
                     healthy(c)?;
-                    let cfg = config(c)?;
-                    if cfg[4] != Value::Null && cfg[4].as_text()? != endpoint {
+                    if config(c)?
+                        .endpoint
+                        .is_some_and(|saved| saved != endpoint)
+                    {
                         return Ok(false);
                     }
                     c.execute(
@@ -900,17 +895,13 @@ impl Replica {
                     .db
                     .read(move |db| {
                         db.try_with_connection(|c| {
-                            let head = rows(
-                                c,
+                            let head = c.query_one::<(Counter, String)>(
                                 "SELECT sequence,hash FROM _day_sync_frontiers WHERE actor=?",
                                 &[text(actor)],
-                            )?
-                            .pop();
-                            head.map_or(Ok(false), |head| {
-                                let through = number(&head[0])?;
-                                Ok(through > sequence
-                                    || (through == sequence && head[1].as_text()? == hash))
-                            })
+                            )?;
+                            Ok(head.is_some_and(|(Counter(through), head)| {
+                                through > sequence || (through == sequence && head == hash)
+                            }))
                         })
                     })
                     .await?;
@@ -952,31 +943,26 @@ impl Replica {
             .read(|db| {
                 db.try_with_connection(|c| {
                     let mut names = std::collections::BTreeSet::new();
-                    for r in rows(
-                        c,
+                    for (actor, Counter(sequence), hash) in c.query_as::<(String, Counter, String)>(
                         "SELECT actor,sequence,hash FROM _day_sync_transactions",
                         &[],
                     )? {
-                        names.insert(wire::record_name(
-                            r[0].as_text()?,
-                            number(&r[1])?,
-                            r[2].as_text()?,
-                        ));
+                        names.insert(wire::record_name(&actor, sequence, &hash));
                     }
-                    for r in rows(c, "SELECT name FROM _day_sync_loaded WHERE applied=1", &[])? {
-                        names.insert(r[0].as_text()?.to_owned());
-                    }
-                    let mut heads = std::collections::BTreeMap::new();
-                    for r in rows(
-                        c,
-                        "SELECT actor,sequence,hash FROM _day_sync_frontiers",
+                    for (name,) in c.query_as::<(String,)>(
+                        "SELECT name FROM _day_sync_loaded WHERE applied=1",
                         &[],
                     )? {
-                        heads.insert(
-                            r[0].as_text()?.to_owned(),
-                            (number(&r[1])?, r[2].as_text()?.to_owned()),
-                        );
+                        names.insert(name);
                     }
+                    let heads = c
+                        .query_as::<(String, Counter, String)>(
+                            "SELECT actor,sequence,hash FROM _day_sync_frontiers",
+                            &[],
+                        )?
+                        .into_iter()
+                        .map(|(actor, Counter(sequence), hash)| (actor, (sequence, hash)))
+                        .collect::<std::collections::BTreeMap<_, _>>();
                     Ok((names, heads))
                 })
             })
@@ -1164,18 +1150,11 @@ impl Replica {
     ) -> Result<(), Error> {
         let listed: std::collections::BTreeSet<_> = names.iter().cloned().collect();
         let hashes = self.db.read(move |db| db.try_with_connection(|c| {
-            rows(c, "SELECT actor,sequence,hash FROM _day_sync_transactions WHERE local=1 AND published=0 ORDER BY sequence", &[])?
-                .into_iter().filter_map(|r| {
-                    let entry = (|| {
-                        let hash = r[2].as_text()?.to_owned();
-                        let name = wire::record_name(r[0].as_text()?, number(&r[1])?, &hash);
-                        Ok::<_, DbError>((name, hash))
-                    })();
-                    match entry {
-                        Ok((name, hash)) => listed.contains(&name).then_some(Ok(hash)),
-                        Err(e) => Some(Err(e)),
-                    }
-                }).collect::<Result<Vec<_>, _>>()
+            Ok(c.query_as::<(String, Counter, String)>("SELECT actor,sequence,hash FROM _day_sync_transactions WHERE local=1 AND published=0 ORDER BY sequence", &[])?
+                .into_iter()
+                .filter(|(actor, Counter(sequence), hash)| listed.contains(&wire::record_name(actor, *sequence, hash)))
+                .map(|(_, _, hash)| hash)
+                .collect::<Vec<_>>())
         })).await?;
         if !hashes.is_empty() {
             self.durable_before_publish().await?;
@@ -1286,7 +1265,7 @@ impl Replica {
         // ordinary outbox publication in that mode rather than defer the suffix forever.
         if allowed && options.max_deletions != 0 && report.snapshots_published != 0 {
             report.uploads_deferred = self.db.read(|db| db.try_with_connection(|c| {
-                number(&rows(c, "SELECT count(*) FROM _day_sync_transactions WHERE local=1 AND published=0", &[])?[0][0])
+                Ok(c.query_one::<(Counter,)>("SELECT count(*) FROM _day_sync_transactions WHERE local=1 AND published=0", &[])?.map_or(0, |(Counter(n),)| n))
             })).await? >= wire::COMPACT_AFTER;
         }
         let mut flushed = false;
@@ -1306,13 +1285,11 @@ impl Replica {
             .read(|db| {
                 db.try_with_connection(|c| {
                     Ok((
-                        number(
-                            &rows(
-                                c,
-                                "SELECT count(*) FROM _day_sync_transactions WHERE applied=0",
-                                &[],
-                            )?[0][0],
-                        )? as usize,
+                        c.query_one::<(Counter,)>(
+                            "SELECT count(*) FROM _day_sync_transactions WHERE applied=0",
+                            &[],
+                        )?
+                        .map_or(0, |(Counter(n),)| n as usize),
                         storage::held(c)?,
                     ))
                 })

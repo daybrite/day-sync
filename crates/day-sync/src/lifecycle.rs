@@ -9,10 +9,10 @@
 use crate::store::{Store, StoreError, StoreErrorKind};
 use crate::{
     Change, Error, Identity, Object, Replica, Space, identity,
-    storage::{self, number, rows, text},
+    storage::{self, Counter, rows, text},
     wire,
 };
-use day_persistence::{DbError, SqliteConnection, Value, WriteOrigin};
+use day_persistence::{DbError, SqliteConnection, SqliteConnectionExt, Value, WriteOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
@@ -110,27 +110,29 @@ pub struct Package {
     manifest: Vec<u8>,
     objects: Vec<Object>,
 }
+/// The application profile the store was opened with.
+fn profile(c: &mut dyn SqliteConnection) -> Result<String, DbError> {
+    c.query_one::<(String,)>("SELECT name FROM _day_sync_profile WHERE id=1", &[])?
+        .map(|(name,)| name)
+        .ok_or_else(|| storage::error("sync.missing_profile"))
+}
+/// The single hash a one-row table holds, `None` when it holds none.
+fn one_hash(c: &mut dyn SqliteConnection, sql: &str) -> Result<Option<String>, DbError> {
+    Ok(c.query_one::<(String,)>(sql, &[])?.map(|(hash,)| hash))
+}
 fn changes(c: &mut dyn SqliteConnection) -> Result<Vec<Change>, DbError> {
     let mut state = BTreeMap::new();
-    for r in rows(
-        c,
+    for (object,) in c.query_as::<(String,)>(
         "SELECT DISTINCT object FROM _day_sync_candidates ORDER BY object",
         &[],
     )? {
-        state.insert(r[0].as_text()?.to_owned(), None);
+        state.insert(object, None);
     }
-    for r in rows(
-        c,
+    for (id, url, title) in c.query_as::<(String, String, String)>(
         "SELECT id,url,title FROM sync_bookmarks ORDER BY id",
         &[],
     )? {
-        state.insert(
-            r[0].as_text()?.to_owned(),
-            Some(crate::BookmarkValue {
-                url: r[1].as_text()?.into(),
-                title: r[2].as_text()?.into(),
-            }),
-        );
+        state.insert(id, Some(crate::BookmarkValue { url, title }));
     }
     Ok(state
         .into_iter()
@@ -142,18 +144,13 @@ fn state_hash(changes: &[Change]) -> Result<String, Error> {
 }
 fn cut(c: &mut dyn SqliteConnection) -> Result<(Cut, Vec<Change>), DbError> {
     storage::healthy(c)?;
-    let fence = rows(c, "SELECT token FROM _day_sync_fence WHERE id=1", &[])?
-        .pop()
-        .ok_or_else(|| storage::error("sync.freeze_required"))?[0]
-        .as_text()?
-        .to_owned();
-    if number(
-        &rows(
-            c,
-            "SELECT count(*) FROM _day_sync_transactions WHERE applied=0 OR (local=1 AND published=0)",
-            &[],
-        )?[0][0],
-    )? != 0
+    let fence = one_hash(c, "SELECT token FROM _day_sync_fence WHERE id=1")?
+        .ok_or_else(|| storage::error("sync.freeze_required"))?;
+    if c.query_one::<(Counter,)>(
+        "SELECT count(*) FROM _day_sync_transactions WHERE applied=0 OR (local=1 AND published=0)",
+        &[],
+    )?
+    .is_some_and(|(Counter(n),)| n != 0)
     {
         return Err(storage::error("sync.unsettled_cut"));
     }
@@ -167,16 +164,16 @@ fn cut(c: &mut dyn SqliteConnection) -> Result<(Cut, Vec<Change>), DbError> {
     let state = changes(c)?;
     // Bind the cut to full replicated metadata and head anchors, not just displayed values
     // and candidate dots. Same-frontier forks can otherwise attest an apparently equal cut.
-    let descriptor = rows(c, "SELECT descriptor FROM _day_sync_space WHERE id=1", &[])?;
-    let space = Space::from_bytes(descriptor[0][0].as_blob()?).map_err(|_| invalid())?;
+    let (descriptor,) = c
+        .query_one::<(Vec<u8>,)>("SELECT descriptor FROM _day_sync_space WHERE id=1", &[])?
+        .ok_or_else(|| storage::error("sync.missing_space"))?;
+    let space = Space::from_bytes(&descriptor).map_err(|_| invalid())?;
     let replicated = crate::compaction::capture(c, &space)?;
     let members = storage::members(c)?;
     Ok((
         Cut {
-            space: storage::config(c)?[0].as_text()?.into(),
-            profile: rows(c, "SELECT name FROM _day_sync_profile WHERE id=1", &[])?[0][0]
-                .as_text()?
-                .into(),
+            space: storage::config(c)?.space,
+            profile: profile(c)?,
             fence,
             roster_hash: wire::digest(&identity::encode(&members).map_err(|_| invalid())?),
             frontier: storage::frontier(c)?,
@@ -571,10 +568,8 @@ impl Replica {
             .write_with_origin(WriteOrigin::Maintenance, move |db| {
                 db.try_with_connection(|c| {
                     storage::healthy(c)?;
-                    if let Some(row) =
-                        rows(c, "SELECT token FROM _day_sync_fence WHERE id=1", &[])?.first()
-                    {
-                        if row[0].as_text()? != token {
+                    if let Some(fence) = one_hash(c, "SELECT token FROM _day_sync_fence WHERE id=1")? {
+                        if fence != token {
                             return Err(storage::error("sync.other_fence"));
                         }
                     } else {
@@ -620,17 +615,16 @@ impl Replica {
         }
         let (source_cut,state,members,obsolete,existing)=self.db.read(|db|db.try_with_connection(|c|{
             let (cut,state)=cut(c)?;
-            let mut obsolete=rows(c,"SELECT actor,sequence,hash FROM _day_sync_transactions ORDER BY actor,sequence",&[])?.iter().map(|r|Ok(format!("tx-{}.{:020}.{}.ds5",r[0].as_text()?,number(&r[1])?,r[2].as_text()?))).collect::<Result<Vec<_>,DbError>>()?;
+            let mut obsolete=c.query_as::<(String,Counter,String)>("SELECT actor,sequence,hash FROM _day_sync_transactions ORDER BY actor,sequence",&[])?.into_iter().map(|(actor,Counter(sequence),hash)|format!("tx-{actor}.{sequence:020}.{hash}.ds5")).collect::<Vec<_>>();
             if !rows(c,"SELECT name FROM _day_sync_snapshots",&[])?.is_empty()
-                && rows(c,"SELECT token FROM _day_sync_listing_fence",&[])?.first().map(|r|r[0].as_text()).transpose()?!=Some(cut.fence.as_str()) {
+                && one_hash(c,"SELECT token FROM _day_sync_listing_fence")?.as_deref()!=Some(cut.fence.as_str()) {
                     return Err(storage::error("sync.frozen_listing_required"));
                 }
-            for row in rows(c,"SELECT name FROM _day_sync_listing ORDER BY name",&[])? {
-                let name=row[0].as_text()?;
-                if wire::parse_filename(name).is_ok() || crate::state::object_name(name) {obsolete.push(name.to_owned());}
+            for (name,) in c.query_as::<(String,)>("SELECT name FROM _day_sync_listing ORDER BY name",&[])? {
+                if wire::parse_filename(&name).is_ok() || crate::state::object_name(&name) {obsolete.push(name);}
             }
             obsolete.sort(); obsolete.dedup();
-            let existing=rows(c,"SELECT manifest FROM _day_sync_handoff WHERE id=1",&[])?.first().map(|r|r[0].as_blob().map(Vec::from)).transpose()?;
+            let existing=c.query_one::<(Vec<u8>,)>("SELECT manifest FROM _day_sync_handoff WHERE id=1",&[])?.map(|(manifest,)|manifest);
             Ok((cut,state,storage::members(c)?,obsolete,existing))
         })).await?;
         if retired.contains(&self.actor) {
@@ -653,13 +647,7 @@ impl Replica {
         let profile = target
             .db
             .read(|db| {
-                db.try_with_connection(|c| {
-                    Ok(
-                        rows(c, "SELECT name FROM _day_sync_profile WHERE id=1", &[])?[0][0]
-                            .as_text()?
-                            .to_owned(),
-                    )
-                })
+                db.try_with_connection(profile)
             })
             .await?;
         if profile != source_cut.profile {
@@ -712,10 +700,8 @@ impl Replica {
                     if cut(c)?.0 != source_cut {
                         return Err(storage::error("sync.cut_changed"));
                     }
-                    if let Some(row) =
-                        rows(c, "SELECT hash FROM _day_sync_handoff WHERE id=1", &[])?.first()
-                    {
-                        if row[0].as_text()? != hash {
+                    if let Some(saved) = one_hash(c, "SELECT hash FROM _day_sync_handoff WHERE id=1")? {
+                        if saved != hash {
                             return Err(storage::error("sync.handoff_fork"));
                         }
                     } else {
@@ -760,23 +746,18 @@ impl Replica {
         self.db
             .write_with_origin(WriteOrigin::RemoteImport, move |db| {
                 let changed = db.try_with_connection(|c| {
-                    if rows(c, "SELECT name FROM _day_sync_profile WHERE id=1", &[])?[0][0]
-                        .as_text()?
-                        != manifest.body.cut.profile
-                    {
+                    if profile(c)? != manifest.body.cut.profile {
                         return Err(invalid());
                     }
-                    if let Some(r) =
-                        rows(c, "SELECT hash FROM _day_sync_bootstrap WHERE id=1", &[])?.first()
-                    {
-                        return if r[0].as_text()? == hash {
+                    if let Some(saved) = one_hash(c, "SELECT hash FROM _day_sync_bootstrap WHERE id=1")? {
+                        return if saved == hash {
                             Ok(false)
                         } else {
                             Err(invalid())
                         };
                     }
-                    if number(&rows(c, "SELECT count(*) FROM _day_sync_transactions", &[])?[0][0])?
-                        != 0
+                    if c.query_one::<(Counter,)>("SELECT count(*) FROM _day_sync_transactions", &[])?
+                        .is_some_and(|(Counter(n),)| n != 0)
                         || !changes(c)?.is_empty()
                         || !storage::frontier(c)?.is_empty()
                     {
@@ -849,24 +830,21 @@ impl Replica {
             .db
             .read(move |db| {
                 db.try_with_connection(|c| {
-                    if storage::config(c)?[4].as_text()? != endpoint
+                    if storage::config(c)?.endpoint.as_deref() != Some(endpoint.as_str())
                         || cut(c)?.0 != expected
-                        || rows(c, "SELECT hash FROM _day_sync_handoff WHERE id=1", &[])?
-                            .first()
-                            .ok_or_else(invalid)?[0]
-                            .as_text()?
+                        || one_hash(c, "SELECT hash FROM _day_sync_handoff WHERE id=1")?
+                            .ok_or_else(invalid)?
                             != hash
                     {
                         return Err(invalid());
                     }
                     app.before_freeze(c)?;
                     let mut refs = BTreeSet::new();
-                    for row in rows(
-                        c,
+                    for row in c.query_as::<crate::CandidateRow>(
                         "SELECT object,actor,sequence,value FROM _day_sync_candidates",
                         &[],
                     )? {
-                        let v = crate::decode_candidate(&row)?;
+                        let v = crate::decode_candidate(row)?;
                         refs.extend(app.asset_references(&Change {
                             id: v.id,
                             value: v.value,
@@ -937,13 +915,11 @@ impl Replica {
         self.db
             .read(move |db| {
                 db.try_with_connection(|c| {
-                    if storage::config(c)?[4].as_text()? != endpoint {
+                    if storage::config(c)?.endpoint.as_deref() != Some(endpoint.as_str()) {
                         return Err(storage::error("sync.endpoint_changed"));
                     }
-                    if rows(c, "SELECT hash FROM _day_sync_handoff WHERE id=1", &[])?
-                        .first()
-                        .ok_or_else(invalid)?[0]
-                        .as_text()?
+                    if one_hash(c, "SELECT hash FROM _day_sync_handoff WHERE id=1")?
+                        .ok_or_else(invalid)?
                         != hash
                     {
                         return Err(invalid());

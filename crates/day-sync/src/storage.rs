@@ -6,7 +6,8 @@ use crate::{
     wire::{self, Transaction},
 };
 use day_persistence::{
-    DbError, Refresh, RowChange, SqliteConnection, TransactionParticipant, Value, WriteOrigin,
+    ColumnValue, DbError, FromRow, Refresh, RowChange, SqlType, SqliteConnection,
+    SqliteConnectionExt, TransactionParticipant, Value, ValueCodec, WriteOrigin,
 };
 use std::{collections::BTreeMap, fs::File, sync::Arc};
 
@@ -33,36 +34,68 @@ pub(crate) fn rows(
 pub(crate) fn number(v: &Value) -> Result<u64, DbError> {
     u64::try_from(v.as_int()?).map_err(|_| error("sync.invalid_counter"))
 }
-pub(crate) fn config(c: &mut dyn SqliteConnection) -> Result<Vec<Value>, DbError> {
-    rows(
-        c,
+/// A stored counter: an `INTEGER` this crate wrote from a `u64`. A negative value is not one
+/// it wrote and reads as `sync.invalid_counter`, as [`number`] does. A tuple column takes the
+/// type; a `FromRow` struct field takes it as a codec, `#[model(with = Counter)]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counter(pub(crate) u64);
+impl ColumnValue for Counter {
+    const SQL_TYPE: SqlType = SqlType::Integer;
+    fn to_sqlite_value(&self) -> Value {
+        int(self.0)
+    }
+    fn from_sqlite_value(v: Value) -> Result<Self, DbError> {
+        number(&v).map(Counter)
+    }
+}
+impl ValueCodec<u64> for Counter {
+    const SQL_TYPE: SqlType = SqlType::Integer;
+    fn to_sqlite_value(v: &u64) -> Value {
+        int(*v)
+    }
+    fn from_sqlite_value(v: Value) -> Result<u64, DbError> {
+        number(&v)
+    }
+}
+/// The store's one configuration row.
+#[derive(FromRow)]
+pub(crate) struct Config {
+    pub(crate) space: String,
+    pub(crate) actor: String,
+    #[model(with = Counter)]
+    pub(crate) next_sequence: u64,
+    #[model(with = Counter)]
+    pub(crate) clock: u64,
+    /// The remote this store publishes to, once one is set.
+    pub(crate) endpoint: Option<String>,
+    #[model(with = Counter)]
+    pub(crate) poisoned: u64,
+}
+pub(crate) fn config(c: &mut dyn SqliteConnection) -> Result<Config, DbError> {
+    c.query_one(
         concat!(
             "SELECT space,actor,next_sequence,clock,endpoint,poisoned ",
             "FROM _day_sync_config WHERE id=1"
         ),
         &[],
     )?
-    .pop()
     .ok_or_else(|| error("sync.missing_config"))
 }
 pub(crate) fn healthy(c: &mut dyn SqliteConnection) -> Result<(), DbError> {
-    if number(&config(c)?[5])? != 0 {
+    if config(c)?.poisoned != 0 {
         return Err(error("sync.fork_quarantined"));
     }
     Ok(())
 }
 pub(crate) fn frontier(c: &mut dyn SqliteConnection) -> Result<BTreeMap<String, u64>, DbError> {
-    rows(
-        c,
-        concat!(
-            "SELECT actor,sequence FROM _day_sync_frontiers ORDER BY ",
-            "actor"
-        ),
-        &[],
-    )?
-    .into_iter()
-    .map(|r| Ok((r[0].as_text()?.into(), number(&r[1])?)))
-    .collect()
+    Ok(c
+        .query_as::<(String, Counter)>(
+            "SELECT actor,sequence FROM _day_sync_frontiers ORDER BY actor",
+            &[],
+        )?
+        .into_iter()
+        .map(|(actor, Counter(sequence))| (actor, sequence))
+        .collect())
 }
 pub(crate) fn install(c: &mut dyn SqliteConnection, identity: &Identity) -> Result<(), DbError> {
     let space = identity.space();
@@ -80,16 +113,15 @@ pub(crate) fn install(c: &mut dyn SqliteConnection, identity: &Identity) -> Resu
     let result = (|| {
         // This is crate-owned protocol DDL, not an application resource.
         c.execute_batch(include_str!("schema.sql"))?;
-        let exists = rows(
-            c,
+        let exists = c.query_one::<(String, Counter, String)>(
             "SELECT space,version,actor FROM _day_sync_config WHERE id=1",
             &[],
         )?;
-        if let Some(row) = exists.first() {
-            if number(&row[1])? != 5 {
+        if let Some((saved, Counter(version), actor)) = &exists {
+            if *version != 5 {
                 return Err(error("sync.unsupported_schema"));
             }
-            if row[0].as_text()? != space || row[2].as_text()? != identity.actor() {
+            if saved != space || actor != identity.actor() {
                 return Err(error("sync.wrong_space"));
             }
         } else {
@@ -102,13 +134,16 @@ pub(crate) fn install(c: &mut dyn SqliteConnection, identity: &Identity) -> Resu
 ),&[text(space),text(identity.actor())])?;
         }
         let descriptor = identity.space.to_bytes().map_err(|_| error("sync.space"))?;
-        let saved = rows(c, "SELECT descriptor FROM _day_sync_space WHERE id=1", &[])?;
-        if let Some(r) = saved.first() {
-            if r[0].as_blob()? != descriptor {
+        let saved = c.query_one::<(Vec<u8>,)>(
+            "SELECT descriptor FROM _day_sync_space WHERE id=1",
+            &[],
+        )?;
+        if let Some((saved,)) = saved {
+            if saved != descriptor {
                 return Err(error("sync.wrong_space"));
             }
         } else {
-            if !exists.is_empty() {
+            if exists.is_some() {
                 return Err(error("sync.missing_space"));
             }
             c.execute(
@@ -198,8 +233,7 @@ impl TransactionParticipant for Journal {
                 }
             }
             loop {
-                let dirty = rows(
-                    c,
+                let dirty = c.query_as::<(String,)>(
                     "SELECT object FROM _day_sync_dirty ORDER BY object LIMIT 128",
                     &[],
                 )?;
@@ -209,32 +243,27 @@ impl TransactionParticipant for Journal {
                 {
                     (self.probe)(Checkpoint::BeforeJournal)?;
                     let cfg = config(c)?;
-                    let sequence = number(&cfg[2])?;
-                    let clock = number(&cfg[3])?
+                    let sequence = cfg.next_sequence;
+                    let clock = cfg
+                        .clock
                         .checked_add(1)
                         .filter(|n| *n < i64::MAX as u64)
                         .ok_or_else(|| error("sync.clock_exhausted"))?;
                     if sequence >= i64::MAX as u64 {
                         return Err(error("sync.sequence_exhausted"));
                     }
-                    let actor = cfg[1].as_text()?.to_owned();
+                    let actor = cfg.actor;
                     let context = frontier(c)?;
                     let previous = if sequence == 1 {
                         None
                     } else {
                         Some(
-                            rows(
-                                c,
-                                concat!(
-                                    "SELECT hash FROM _day_sync_frontiers WHERE actor=? AND ",
-                                    "sequence=?"
-                                ),
+                            c.query_one::<(String,)>(
+                                "SELECT hash FROM _day_sync_frontiers WHERE actor=? AND sequence=?",
                                 &[text(&actor), int(sequence - 1)],
                             )?
-                            .pop()
-                            .ok_or_else(|| error("sync.missing_predecessor"))?[0]
-                                .as_text()?
-                                .into(),
+                            .ok_or_else(|| error("sync.missing_predecessor"))?
+                            .0,
                         )
                     };
                     let revision = reader(self.application.as_deref());
@@ -244,21 +273,13 @@ impl TransactionParticipant for Journal {
                     let mut requires = None;
                     let mut changes = vec![];
                     let mut size = 16_384;
-                    for row in dirty {
-                        let id = row[0].as_text()?.to_owned();
-                        let value = rows(
-                            c,
-                            "SELECT url,title FROM sync_bookmarks WHERE id=?",
-                            &[text(&id)],
-                        )?
-                        .pop()
-                        .map(|r| {
-                            Ok::<_, DbError>(BookmarkValue {
-                                url: r[0].as_text()?.into(),
-                                title: r[1].as_text()?.into(),
-                            })
-                        })
-                        .transpose()?;
+                    for (id,) in dirty {
+                        let value = c
+                            .query_one::<(String, String)>(
+                                "SELECT url,title FROM sync_bookmarks WHERE id=?",
+                                &[text(&id)],
+                            )?
+                            .map(|(url, title)| BookmarkValue { url, title });
                         let change = Change { id, value };
                         let needed = self
                             .application
@@ -286,7 +307,7 @@ impl TransactionParticipant for Journal {
                         version: 5,
                         requires: requires.unwrap_or(1),
                         revision,
-                        space: cfg[0].as_text()?.into(),
+                        space: cfg.space,
                         actor,
                         sequence,
                         lamport: clock,
@@ -349,7 +370,8 @@ pub(crate) fn reserve(
     local: bool,
 ) -> Result<(), DbError> {
     // Separate retained-history budget; 4,096 is a compaction trigger, not a lifetime cap.
-    if number(&rows(c, "SELECT count(*) FROM _day_sync_transactions", &[])?[0][0])? >= 65_536 {
+    let retained = c.query_one::<(u64,)>("SELECT count(*) FROM _day_sync_transactions", &[])?;
+    if retained.map_or(0, |(n,)| n) >= 65_536 {
         return Err(error("sync.retention_limit"));
     }
     c.execute(concat!(
@@ -414,12 +436,13 @@ pub(crate) fn merge(
             project_object(c, &change.id, application)?;
         }
     }
-    let hash = rows(
-        c,
-        "SELECT hash FROM _day_sync_transactions WHERE actor=? AND sequence=?",
-        &[text(&tx.actor), int(tx.sequence)],
-    )?[0][0]
-        .clone();
+    let hash = c
+        .query_one::<(String,)>(
+            "SELECT hash FROM _day_sync_transactions WHERE actor=? AND sequence=?",
+            &[text(&tx.actor), int(tx.sequence)],
+        )?
+        .ok_or_else(|| error("sync.missing_transaction"))?
+        .0;
     c.execute(
         concat!(
             concat!(
@@ -431,7 +454,7 @@ pub(crate) fn merge(
         &[
             text(&tx.actor),
             int(tx.sequence),
-            hash.clone(),
+            text(&hash),
             int(tx.lamport),
         ],
     )?;
@@ -444,7 +467,7 @@ pub(crate) fn merge(
     )?;
     c.execute(
         "UPDATE _day_sync_loaded SET applied=1 WHERE name=?",
-        &[text(tx.filename(hash.as_text()?))],
+        &[text(tx.filename(&hash))],
     )?;
     c.execute(
         "UPDATE _day_sync_config SET clock=max(clock,?) WHERE id=1",
@@ -461,31 +484,26 @@ pub(crate) fn project_object(
     object: &str,
     application: Option<&dyn crate::Application>,
 ) -> Result<(), DbError> {
-    let held = rows(
-        c,
-        "SELECT max(requires) FROM _day_sync_candidates WHERE object=? AND requires>?",
-        &[text(object), int(reader(application).into())],
-    )?
-    .pop()
-    .filter(|r| r[0] != Value::Null);
+    let held = c
+        .query_one::<(Option<Counter>,)>(
+            "SELECT max(requires) FROM _day_sync_candidates WHERE object=? AND requires>?",
+            &[text(object), int(reader(application).into())],
+        )?
+        .and_then(|(requires,)| requires);
     let is_held = held.is_some();
-    let required = held
-        .as_ref()
-        .map(|r| number(&r[0]).map(|n| n as u32))
-        .transpose()?;
-    if let Some(row) = held {
+    let required = held.map(|Counter(n)| n as u32);
+    if let Some(requires) = held {
         c.execute(
             concat!(
                 "INSERT INTO _day_sync_held(object,requires) VALUES(?,?) ",
                 "ON CONFLICT(object) DO UPDATE SET requires=excluded.requires"
             ),
-            &[text(object), row[0].clone()],
+            &[text(object), requires.to_sqlite_value()],
         )?;
     } else {
         c.execute("DELETE FROM _day_sync_held WHERE object=?", &[text(object)])?;
     }
-    let candidates = rows(
-        c,
+    let candidates = c.query_as::<(Option<Vec<u8>>,)>(
         "SELECT value FROM _day_sync_candidates WHERE object=? AND requires<=? ORDER BY value IS NULL DESC,lamport DESC,actor DESC,sequence DESC",
         &[text(object), int(reader(application).into())],
     )?;
@@ -503,14 +521,12 @@ pub(crate) fn project_object(
     }
     let values = candidates
         .iter()
-        .map(|r| {
-            if r[0] == Value::Null {
-                Ok(None)
-            } else {
-                serde_json::from_slice(r[0].as_blob()?)
-                    .map(Some)
-                    .map_err(|_| error("sync.invalid_candidate"))
-            }
+        .map(|(value,)| {
+            value
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()
+                .map_err(|_| error("sync.invalid_candidate"))
         })
         .collect::<Result<Vec<Option<BookmarkValue>>, DbError>>()?;
     let index = if let Some(app) = application {
@@ -528,11 +544,9 @@ pub(crate) fn project_object(
     let winner = candidates
         .get(index)
         .ok_or_else(|| error("sync.invalid_resolution"))?;
-    if winner[0] == Value::Null {
-        c.execute("DELETE FROM sync_bookmarks WHERE id=?", &[text(object)])?;
-    } else {
-        let value: BookmarkValue = serde_json::from_slice(winner[0].as_blob()?)
-            .map_err(|_| error("sync.invalid_candidate"))?;
+    if let (Some(bytes),) = winner {
+        let value: BookmarkValue =
+            serde_json::from_slice(bytes).map_err(|_| error("sync.invalid_candidate"))?;
         c.execute(
             concat!(
                 concat!(
@@ -543,6 +557,8 @@ pub(crate) fn project_object(
             ),
             &[text(object), text(value.url), text(value.title)],
         )?;
+    } else {
+        c.execute("DELETE FROM sync_bookmarks WHERE id=?", &[text(object)])?;
     }
     if let Some(app) = application {
         app.project(c, object, values[index].as_ref())?;
@@ -555,27 +571,26 @@ pub(crate) fn release_held(
     c: &mut dyn SqliteConnection,
     application: Option<&dyn crate::Application>,
 ) -> Result<usize, DbError> {
-    let held = rows(
-        c,
+    let held = c.query_as::<(String,)>(
         "SELECT object FROM _day_sync_held WHERE requires<=? ORDER BY object",
         &[int(reader(application).into())],
     )?;
-    for row in &held {
-        project_object(c, row[0].as_text()?, application)?;
+    for (object,) in &held {
+        project_object(c, object, application)?;
     }
     Ok(held.len())
 }
 /// Objects held for a newer build, and the highest revision they need (0 when none).
 pub(crate) fn held(c: &mut dyn SqliteConnection) -> Result<(u64, u32), DbError> {
-    let row = rows(
-        c,
-        "SELECT count(*),coalesce(max(requires),0) FROM _day_sync_held",
-        &[],
-    )?
-    .remove(0);
+    let (Counter(count), Counter(requires)) = c
+        .query_one(
+            "SELECT count(*),coalesce(max(requires),0) FROM _day_sync_held",
+            &[],
+        )?
+        .unwrap_or_default();
     Ok((
-        number(&row[0])?,
-        u32::try_from(number(&row[1])?).map_err(|_| error("sync.invalid_counter"))?,
+        count,
+        u32::try_from(requires).map_err(|_| error("sync.invalid_counter"))?,
     ))
 }
 pub(crate) fn ready(
@@ -592,31 +607,28 @@ pub(crate) fn ready(
     {
         return Ok(false);
     }
-    let head = rows(
-        c,
+    let head = c.query_one::<(String,)>(
         "SELECT hash FROM _day_sync_frontiers WHERE actor=?",
         &[text(&tx.actor)],
     )?;
-    if tx.previous.as_deref() != head.first().map(|r| r[0].as_text()).transpose()? {
+    if tx.previous.as_deref() != head.as_ref().map(|(hash,)| hash.as_str()) {
         return Err(error("sync.hash_chain_mismatch"));
     }
     let mut exact = 0;
     let mut upper = 0;
     let mut compacted = false;
     for (actor, seq) in &tx.context {
-        if let Some(row) = rows(c,"SELECT lamport,bytes FROM _day_sync_transactions WHERE actor=? AND sequence=? AND applied=1",&[text(actor),int(*seq)])?.pop() {
-            let clock = number(&row[0])?;
+        if let Some((Counter(clock), bytes)) = c.query_one::<(Counter, Vec<u8>)>("SELECT lamport,bytes FROM _day_sync_transactions WHERE actor=? AND sequence=? AND applied=1",&[text(actor),int(*seq)])? {
             exact = exact.max(clock);
             upper = upper.max(clock);
-            let dependency = identity.decode_record(row[1].as_blob()?).map_err(|_| error("sync.dependency_integrity"))?;
+            let dependency = identity.decode_record(&bytes).map_err(|_| error("sync.dependency_integrity"))?;
             if dependency.context.iter().any(|(a,n)| tx.context.get(a).copied().unwrap_or(0) < *n) {
                 return Err(error("sync.non_closed_context"));
             }
         } else {
-            let h = rows(c,"SELECT sequence,lamport FROM _day_sync_frontiers WHERE actor=?",&[text(actor)])?.pop().ok_or_else(|| error("sync.missing_dependency"))?;
-            let clock = number(&h[1])?;
+            let (Counter(sequence), Counter(clock)) = c.query_one::<(Counter, Counter)>("SELECT sequence,lamport FROM _day_sync_frontiers WHERE actor=?",&[text(actor)])?.ok_or_else(|| error("sync.missing_dependency"))?;
             upper = upper.max(clock);
-            if number(&h[0])? == *seq { exact = exact.max(clock); } else { compacted = true; }
+            if sequence == *seq { exact = exact.max(clock); } else { compacted = true; }
         }
     }
     if tx.lamport <= exact
@@ -629,10 +641,11 @@ pub(crate) fn ready(
 }
 
 pub(crate) fn members(c: &mut dyn SqliteConnection) -> Result<Vec<Vec<u8>>, DbError> {
-    rows(c, "SELECT bytes FROM _day_sync_members ORDER BY actor", &[])?
+    Ok(c
+        .query_as::<(Vec<u8>,)>("SELECT bytes FROM _day_sync_members ORDER BY actor", &[])?
         .into_iter()
-        .map(|r| Ok(r[0].as_blob()?.to_vec()))
-        .collect()
+        .map(|(bytes,)| bytes)
+        .collect())
 }
 pub(crate) fn insert_member(
     c: &mut dyn SqliteConnection,
@@ -643,13 +656,12 @@ pub(crate) fn insert_member(
     if member.space != identity.space {
         return Err(error("sync.wrong_space"));
     }
-    let existing = rows(
-        c,
+    let existing = c.query_one::<(Vec<u8>,)>(
         "SELECT bytes FROM _day_sync_members WHERE actor=?",
         &[text(&member.actor)],
     )?;
-    if let Some(r) = existing.first() {
-        if r[0].as_blob()? != bytes {
+    if let Some((existing,)) = existing {
+        if existing != bytes {
             return Err(error("sync.member_collision"));
         }
         return Ok(());
@@ -670,7 +682,7 @@ pub(crate) fn recorded_hash(
     actor: &str,
     sequence: u64,
 ) -> Result<Option<String>, DbError> {
-    rows(c, "SELECT hash FROM _day_sync_transactions WHERE actor=? AND sequence=? UNION ALL SELECT hash FROM _day_sync_loaded WHERE applied=1 AND name GLOB ? LIMIT 1",
+    Ok(c.query_one::<(String,)>("SELECT hash FROM _day_sync_transactions WHERE actor=? AND sequence=? UNION ALL SELECT hash FROM _day_sync_loaded WHERE applied=1 AND name GLOB ? LIMIT 1",
         &[text(actor), int(sequence), text(wire::record_name(actor, sequence, "*"))])?
-        .pop().map(|r| r[0].as_text().map(str::to_owned)).transpose()
+        .map(|(hash,)| hash))
 }

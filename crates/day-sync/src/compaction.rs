@@ -5,10 +5,10 @@ use crate::{
     Checkpoint, Error, Identity, Object, Replica, RunGuard, Space, Store, SyncOptions, SyncReport,
     identity,
     state::{Candidate, Head, Manifest, PART_BYTES, State},
-    storage::{self, error, int, number, rows, text},
+    storage::{self, Counter, error, int, rows, text},
     wire,
 };
-use day_persistence::{DbError, SqliteConnection, Value, WriteOrigin};
+use day_persistence::{DbError, SqliteConnection, SqliteConnectionExt, Value, WriteOrigin};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::Ordering,
@@ -20,43 +20,39 @@ pub(crate) fn capture(c: &mut dyn SqliteConnection, space: &Space) -> Result<Sta
         heads: BTreeMap::new(),
         objects: BTreeMap::new(),
     };
-    for r in rows(
-        c,
-        "SELECT actor,sequence,hash,lamport FROM _day_sync_frontiers ORDER BY actor",
-        &[],
-    )? {
+    for (actor, Counter(sequence), hash, Counter(lamport)) in c
+        .query_as::<(String, Counter, String, Counter)>(
+            "SELECT actor,sequence,hash,lamport FROM _day_sync_frontiers ORDER BY actor",
+            &[],
+        )?
+    {
         s.heads.insert(
-            r[0].as_text()?.into(),
+            actor,
             Head {
-                sequence: number(&r[1])?,
-                hash: r[2].as_text()?.into(),
-                lamport: number(&r[3])?,
+                sequence,
+                hash,
+                lamport,
             },
         );
     }
-    for r in rows(
-        c,
-        "SELECT object,actor,sequence,lamport,requires,revision,value FROM _day_sync_candidates ORDER BY object,actor,sequence",
-        &[],
-    )? {
-        s.objects
-            .entry(r[0].as_text()?.into())
-            .or_default()
-            .push(Candidate {
-                actor: r[1].as_text()?.into(),
-                sequence: number(&r[2])?,
-                lamport: number(&r[3])?,
-                requires: number(&r[4])? as u32,
-                revision: number(&r[5])? as u32,
-                value: if r[6] == Value::Null {
-                    None
-                } else {
-                    Some(
-                        serde_json::from_slice(r[6].as_blob()?)
-                            .map_err(|_| error("sync.invalid_candidate"))?,
-                    )
-                },
-            });
+    for (object, actor, Counter(sequence), Counter(lamport), Counter(requires), Counter(revision), value) in c
+        .query_as::<(String, String, Counter, Counter, Counter, Counter, Option<Vec<u8>>)>(
+            "SELECT object,actor,sequence,lamport,requires,revision,value FROM _day_sync_candidates ORDER BY object,actor,sequence",
+            &[],
+        )?
+    {
+        s.objects.entry(object).or_default().push(Candidate {
+            actor,
+            sequence,
+            lamport,
+            requires: requires as u32,
+            revision: revision as u32,
+            value: value
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()
+                .map_err(|_| error("sync.invalid_candidate"))?,
+        });
     }
     Ok(s)
 }
@@ -163,13 +159,11 @@ impl Replica {
                 db.try_with_connection(|c| {
                     Ok((
                         rows(c, "SELECT id FROM _day_sync_fence", &[])?.is_empty(),
-                        number(
-                            &rows(
-                                c,
-                                "SELECT count(*) FROM _day_sync_transactions WHERE applied=1",
-                                &[],
-                            )?[0][0],
-                        )?,
+                        c.query_one::<(Counter,)>(
+                            "SELECT count(*) FROM _day_sync_transactions WHERE applied=1",
+                            &[],
+                        )?
+                        .map_or(0, |(Counter(n),)| n),
                         !rows(c, "SELECT id FROM _day_sync_compaction", &[])?.is_empty(),
                         // Imported snapshots can prune transaction rows while exact applied
                         // input receipts remain. Those inputs still need eventual cleanup.
@@ -186,9 +180,9 @@ impl Replica {
     }
     pub(crate) async fn pending_cleanup(&self) -> Result<usize, Error> {
         Ok(self.db.read(|db| db.try_with_connection(|c| {
-            let Some(r) = rows(c, "SELECT c.inputs,coalesce(p.next_input,0) FROM _day_sync_compaction c LEFT JOIN _day_sync_compaction_progress p ON c.id=p.id", &[])?.pop() else { return Ok(0); };
-            let inputs: Vec<String> = serde_json::from_slice(r[0].as_blob()?).map_err(|_| error("sync.snapshot_integrity"))?;
-            inputs.len().checked_sub(number(&r[1])? as usize).ok_or_else(|| error("sync.snapshot_integrity"))
+            let Some((inputs, Counter(next))) = c.query_one::<(Vec<u8>, Counter)>("SELECT c.inputs,coalesce(p.next_input,0) FROM _day_sync_compaction c LEFT JOIN _day_sync_compaction_progress p ON c.id=p.id", &[])? else { return Ok(0); };
+            let inputs: Vec<String> = serde_json::from_slice(&inputs).map_err(|_| error("sync.snapshot_integrity"))?;
+            inputs.len().checked_sub(next as usize).ok_or_else(|| error("sync.snapshot_integrity"))
         })).await?)
     }
     pub(crate) async fn loaded(&self, object: &Object) -> Result<(), Error> {
@@ -256,15 +250,12 @@ impl Replica {
                         {
                             return Ok(false);
                         }
-                        if let Some(r) = rows(
-                            c,
+                        if let Some((bytes,)) = c.query_one::<(Vec<u8>,)>(
                             "SELECT bytes FROM _day_sync_transactions WHERE actor=? AND sequence=?",
                             &[text(a), int(h.sequence.saturating_add(1))],
-                        )?
-                        .pop()
-                        {
+                        )? {
                             let tx = identity
-                                .decode_record(r[0].as_blob()?)
+                                .decode_record(&bytes)
                                 .map_err(|_| error("sync.local_integrity"))?;
                             if tx.previous.as_deref() != Some(&h.hash) {
                                 return Ok(false);
@@ -356,15 +347,16 @@ impl Replica {
         let (known, pass, pending) = self.db.write_with_origin(WriteOrigin::Maintenance, move |db| {
             db.try_with_connection(|c| {
                 c.execute("UPDATE _day_sync_maintenance SET pass=pass+1 WHERE id=1", &[])?;
-                let pass = number(&rows(c, "SELECT pass FROM _day_sync_maintenance WHERE id=1", &[])?[0][0])?;
+                let (Counter(pass),) = c.query_one("SELECT pass FROM _day_sync_maintenance WHERE id=1", &[])?
+                    .ok_or_else(|| error("sync.missing_maintenance"))?;
                 let mut known = BTreeMap::new();
-                for r in rows(c, "SELECT s.name,s.manifest,s.loaded,coalesce(v.pass,0) FROM _day_sync_snapshots s LEFT JOIN _day_sync_snapshot_checks v ON v.name=s.name", &[])? {
-                    let m = Manifest::decode(r[0].as_text()?, r[1].as_blob()?, &space)
+                for (name, manifest, Counter(loaded), Counter(checked)) in c.query_as::<(String, Vec<u8>, Counter, Counter)>("SELECT s.name,s.manifest,s.loaded,coalesce(v.pass,0) FROM _day_sync_snapshots s LEFT JOIN _day_sync_snapshot_checks v ON v.name=s.name", &[])? {
+                    let m = Manifest::decode(&name, &manifest, &space)
                         .map_err(|_| error("sync.snapshot_integrity"))?;
-                    known.insert(m.name(), (m, number(&r[2])? != 0, number(&r[3])?));
+                    known.insert(m.name(), (m, loaded != 0, checked));
                 }
-                let pending = rows(c, "SELECT body FROM _day_sync_compaction WHERE id=1", &[])?.pop()
-                    .map(|r| Manifest::from_body(r[0].as_blob()?).map(|m| m.name()).map_err(|_| error("sync.snapshot_integrity")))
+                let pending = c.query_one::<(Vec<u8>,)>("SELECT body FROM _day_sync_compaction WHERE id=1", &[])?
+                    .map(|(body,)| Manifest::from_body(&body).map(|m| m.name()).map_err(|_| error("sync.snapshot_integrity")))
                     .transpose()?;
                 Ok((known, pass, pending))
             })
@@ -473,14 +465,13 @@ impl Replica {
             .db
             .read(move |db| {
                 db.try_with_connection(|c| {
-                    let r = rows(
-                        c,
-                        "SELECT manifest FROM _day_sync_snapshots WHERE name=?",
-                        &[text(&name)],
-                    )?
-                    .pop()
-                    .ok_or_else(|| error("sync.snapshot_integrity"))?;
-                    Manifest::decode(&name, r[0].as_blob()?, &space)
+                    let (manifest,) = c
+                        .query_one::<(Vec<u8>,)>(
+                            "SELECT manifest FROM _day_sync_snapshots WHERE name=?",
+                            &[text(&name)],
+                        )?
+                        .ok_or_else(|| error("sync.snapshot_integrity"))?;
+                    Manifest::decode(&name, &manifest, &space)
                         .map_err(|_| error("sync.snapshot_integrity"))
                 })
             })
@@ -524,17 +515,13 @@ impl Replica {
             .write_with_origin(WriteOrigin::Maintenance, move |db| {
                 db.try_with_connection(|c| {
                     allowed(c)?;
-                    if let Some(r) = rows(
-                        c,
+                    if let Some((body, inputs)) = c.query_one::<(Vec<u8>, Vec<u8>)>(
                         "SELECT body,inputs FROM _day_sync_compaction WHERE id=1",
                         &[],
-                    )?
-                    .pop()
-                    {
-                        let body = r[0].as_blob()?.to_vec();
+                    )? {
                         let manifest = Manifest::from_body(&body)
                             .map_err(|_| error("sync.snapshot_integrity"))?;
-                        return Ok(Ok(Some((body, r[1].as_blob()?.to_vec(), manifest))));
+                        return Ok(Ok(Some((body, inputs, manifest))));
                     }
                     let s = capture(c, &space)?;
                     let (body, m) = match Manifest::encode_state(&s) {
@@ -542,27 +529,24 @@ impl Replica {
                         Err(e) => return Ok(Err(e)),
                     };
                     let mut inputs = vec![];
-                    for r in rows(
-                        c,
+                    for (name, saved) in c.query_as::<(String, String)>(
                         "SELECT name,hash FROM _day_sync_loaded WHERE applied=1 ORDER BY name",
                         &[],
                     )? {
-                        let name = r[0].as_text()?;
-                        let (actor, seq, hash) = wire::parse_filename(name)
+                        let (actor, seq, hash) = wire::parse_filename(&name)
                             .map_err(|_| error("sync.loaded_integrity"))?;
-                        if hash != r[1].as_text()? {
+                        if hash != saved {
                             return Err(error("sync.loaded_integrity"));
                         }
                         if seq <= s.sequence(&actor) {
-                            inputs.push(name.to_owned());
+                            inputs.push(name);
                         }
                     }
-                    for r in rows(
-                        c,
+                    for (name, manifest) in c.query_as::<(String, Vec<u8>)>(
                         "SELECT name,manifest FROM _day_sync_snapshots WHERE loaded=1 ORDER BY name",
                         &[],
                     )? {
-                        let old = Manifest::decode(r[0].as_text()?, r[1].as_blob()?, &space)
+                        let old = Manifest::decode(&name, &manifest, &space)
                             .map_err(|_| error("sync.snapshot_integrity"))?;
                         if old.name() != m.name()
                             && m.covers(&old)
@@ -646,7 +630,9 @@ impl Replica {
                 c.execute("INSERT OR REPLACE INTO _day_sync_snapshots(name,manifest) VALUES(?,?)", &[text(&snapshot_name), Value::Blob(manifest)])?;
                 c.execute("INSERT OR REPLACE INTO _day_sync_snapshot_checks SELECT ?,pass FROM _day_sync_maintenance WHERE id=1", &[text(snapshot_name)])?;
                 c.execute("INSERT OR IGNORE INTO _day_sync_compaction_progress VALUES(1,0)", &[])?;
-                number(&rows(c, "SELECT next_input FROM _day_sync_compaction_progress WHERE id=1", &[])?[0][0])
+                c.query_one::<(Counter,)>("SELECT next_input FROM _day_sync_compaction_progress WHERE id=1", &[])?
+                    .map(|(Counter(next),)| next)
+                    .ok_or_else(|| error("sync.snapshot_integrity"))
             })
         }).await? as usize;
         report.snapshots_published += 1;

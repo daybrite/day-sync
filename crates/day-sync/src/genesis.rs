@@ -7,7 +7,7 @@ use crate::{
     storage::{self, error, rows, text},
     wire,
 };
-use day_persistence::{Value, WriteOrigin};
+use day_persistence::{SqliteConnectionExt, Value, WriteOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,10 +90,11 @@ impl Replica {
             .write_with_origin(WriteOrigin::RemoteImport, move |db| {
                 let changed = db.try_with_connection(|c| {
                     storage::healthy(c)?;
-                    if let Some(r) =
-                        rows(c, "SELECT marker FROM _day_sync_genesis WHERE id=1", &[])?.pop()
-                    {
-                        return if r[0].as_text()? == marker {
+                    if let Some((saved,)) = c.query_one::<(String,)>(
+                        "SELECT marker FROM _day_sync_genesis WHERE id=1",
+                        &[],
+                    )? {
+                        return if saved == marker {
                             Ok(false)
                         } else {
                             Err(error("sync.genesis_fork"))
@@ -158,10 +159,9 @@ impl Replica {
             .db
             .read(|db| {
                 db.try_with_connection(|c| {
-                    rows(c, "SELECT body FROM _day_sync_genesis WHERE id=1", &[])?
-                        .first()
-                        .map(|r| r[0].as_blob().map(Vec::from))
-                        .transpose()
+                    Ok(c
+                        .query_one::<(Vec<u8>,)>("SELECT body FROM _day_sync_genesis WHERE id=1", &[])?
+                        .map(|(body,)| body))
                 })
             })
             .await?;
